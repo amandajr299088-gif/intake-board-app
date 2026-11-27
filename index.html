@@ -1,0 +1,110 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>收檢看板</title>
+<meta name="theme-color" content="#0a7770">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon-192.png">
+<style>
+/* 收檢看板 APP 外殼（1127-A）：整個視窗放看板；只有需要處理的事情時，上方才出現一條提示列 */
+:root{
+  --bg:#f3f6f7; --ink:#111a20; --muted:#5b6870; --line:#d8e0e4;
+  --brand:#0a7770; --brand-ink:#ffffff; --warn-bg:#fff4dc; --warn-ink:#6b4600;
+  --f:"IBM Plex Sans","Noto Sans TC","Microsoft JhengHei",system-ui,sans-serif;
+}
+@media (prefers-color-scheme: dark){:root{
+  --bg:#0d1316; --ink:#e6edef; --muted:#9aa9b0; --line:#273338;
+  --brand:#3fb7ab; --brand-ink:#0a1614; --warn-bg:#352b14; --warn-ink:#f5d58a; color-scheme:dark}}
+html,body{height:100%;margin:0}
+body{display:flex;flex-direction:column;background:var(--bg);color:var(--ink);font:14px/1.5 var(--f)}
+#bar{display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding:8px 14px;background:var(--warn-bg);color:var(--warn-ink);border-bottom:1px solid var(--line);font-size:13.5px}
+#bar[hidden]{display:none}
+#bar .sp{flex:1}
+#bar button{font:inherit;font-size:13px;border-radius:6px;padding:5px 12px;cursor:pointer;border:1px solid currentColor;background:transparent;color:inherit}
+#bar button.pri{background:var(--brand);color:var(--brand-ink);border-color:var(--brand);font-weight:600}
+#bar button:focus-visible{outline:2px solid var(--brand);outline-offset:2px}
+iframe{flex:1;width:100%;border:0;display:block;background:var(--bg)}
+</style>
+</head>
+<body>
+<div id="bar" role="status" hidden></div>
+<iframe id="board" title="收檢進度看板" allow="clipboard-read; clipboard-write; autoplay"></iframe>
+<script>
+/* ★ 唯一需要設定的地方：收檢看板的網址（從 Apps Script「部署 → 管理部署作業 → 網址」按複製，不要手打） */
+const DASHBOARD_URL = 'https://script.google.com/macros/s/AKfycbwcoyf5abLHa4jBhFwzB0Ulr1duqbFsmavB9JILGSUOu0ZCBKovaC9onAKWv3efLq3D0Q/exec';
+
+(function(){
+  const VERSION = '1127-A';
+  const BOARD_ORIGIN = /^https:\/\/[a-z0-9-]+\.googleusercontent\.com$/; /* Apps Script 網頁實際執行的網域 */
+  const bar = document.getElementById('bar'), frame = document.getElementById('board');
+  const ls = { get(k){ try { return localStorage.getItem(k); } catch (e) { return null; } }, set(k, v){ try { localStorage.setItem(k, v); } catch (e) {} } };
+  let board = null, boardOrigin = '', unread = 0, connectLate = false;
+
+  if (!/^https:\/\/script\.google\.com\//.test(DASHBOARD_URL)) {
+    showBar('尚未設定看板網址：請在 index.html 的 DASHBOARD_URL 貼上收檢看板網址（https://script.google.com/… 開頭）。', []);
+    return;
+  }
+  frame.src = DASHBOARD_URL;
+
+  /* ---------- 提示列：同一時間只顯示最重要的一則 ---------- */
+  function showBar(text, buttons){
+    bar.innerHTML = '';
+    const s = document.createElement('span'); s.textContent = text; bar.appendChild(s);
+    const sp = document.createElement('span'); sp.className = 'sp'; bar.appendChild(sp);
+    buttons.forEach(([label, fn, pri]) => { const b = document.createElement('button'); b.type = 'button'; b.textContent = label; if (pri) b.className = 'pri'; b.onclick = fn; bar.appendChild(b); });
+    bar.hidden = false;
+  }
+  const hideBar = () => { bar.hidden = true; bar.innerHTML = ''; };
+  const installed = () => matchMedia('(display-mode: standalone)').matches || matchMedia('(display-mode: window-controls-overlay)').matches;
+  function refreshBar(){
+    if (!board && connectLate) return showBar('看板沒有回應。請確認網路，或看板是否已更新到 ' + VERSION + ' 版（左上角版本標示）。', [['重新載入', () => location.reload(), true]]);
+    if (!('Notification' in window)) return showBar('這個瀏覽器不支援 Windows 通知，請改用 Microsoft Edge 開啟。', []);
+    if (Notification.permission === 'default') return showBar('開啟 Windows 通知：視窗縮小或被擋住時，新案件也會提醒你。', [['允許通知', askPermission, true]]);
+    if (Notification.permission === 'denied') return showBar('Windows 通知已被封鎖。請按視窗右上角「⋯」→「應用程式權限」（或網址列左側的鎖頭）→「通知」改為允許，再重新開啟。', [['重新載入', () => location.reload()]]);
+    if (!installed() && ls.get('ib.app.installHint') !== '1') return showBar('建議安裝成應用程式：Edge 右上角「⋯」→「應用程式」→「將此網站安裝為應用程式」，之後從工作列一鍵開啟。', [['知道了', () => { ls.set('ib.app.installHint', '1'); refreshBar(); }]]);
+    hideBar();
+  }
+  async function askPermission(){
+    try {
+      const p = await Notification.requestPermission();
+      if (p === 'granted') { const n = new Notification('收檢看板通知已開啟', { body: '之後有新案件，會在這裡提醒你。', icon: 'icon-192.png', tag: 'intake-test' }); n.onclick = () => { window.focus(); n.close(); }; }
+    } catch (e) {}
+    refreshBar();
+  }
+
+  /* ---------- 未讀數字（工作列圖示） ---------- */
+  function setBadge(n){ unread = n; try { if (n > 0 && navigator.setAppBadge) navigator.setAppBadge(n); else if (navigator.clearAppBadge) navigator.clearAppBadge(); } catch (e) {} document.title = n > 0 ? '(' + n + ') 收檢看板' : '收檢看板'; }
+  const onTop = () => document.visibilityState === 'visible' && document.hasFocus();
+  window.addEventListener('focus', () => setBadge(0));
+  document.addEventListener('visibilitychange', () => { if (onTop()) setBadge(0); });
+
+  /* ---------- 和看板往來 ---------- */
+  function notifyNew(items){
+    if (onTop()) return;                                   /* 確認事項 1：APP 在最前面時只顯示看板通知卡 */
+    if (!('Notification' in window) || Notification.permission !== 'granted') return;
+    const lines = items.slice(0, 5).map(it => [it.id, it.temp || '溫層未填', it.cs || '客服空白'].join('｜') + (it.kind === 'assign' ? '（改派）' : ''));
+    if (items.length > 5) lines.push('還有 ' + (items.length - 5) + ' 件');
+    const keys = items.map(it => it.key);
+    const n = new Notification('新案件 ' + items.length + ' 件', { body: lines.join('\n'), icon: 'icon-192.png', tag: 'intake-' + Date.now() });
+    n.onclick = () => {
+      window.focus(); n.close(); setBadge(0);
+      if (board) board.postMessage({ app: 'intake-shell', t: 'focusCases', keys }, boardOrigin);
+    };
+    setBadge(unread + items.length);
+  }
+  window.addEventListener('message', e => {
+    if (!BOARD_ORIGIN.test(e.origin)) return;
+    const m = e.data || {}; if (m.app !== 'intake-board') return;
+    if (m.t === 'hello') { board = e.source; boardOrigin = e.origin; board.postMessage({ app: 'intake-shell', t: 'ack', v: VERSION }, boardOrigin); refreshBar(); return; }
+    if (m.t === 'newCases' && Array.isArray(m.items) && m.items.length) { board = e.source; boardOrigin = e.origin; notifyNew(m.items); }
+  });
+
+  setTimeout(() => { connectLate = true; refreshBar(); }, 30000);
+  refreshBar();
+  window.__shell = { notifyNew, get unread(){ return unread; }, get connected(){ return !!board; } };
+})();
+</script>
+</body>
+</html>
